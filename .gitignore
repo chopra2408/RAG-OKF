@@ -1,0 +1,9 @@
+venv/
+memory.db
+/__pycache__/
+uploads/
+okf_knowledge_graph.json
+memory.db-shm
+memory.db-wal
+__pycache__/
+.env
