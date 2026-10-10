@@ -7,3 +7,4 @@ memory.db-shm
 memory.db-wal
 __pycache__/
 .env
+okf_vault/

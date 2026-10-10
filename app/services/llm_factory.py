@@ -8,13 +8,11 @@ def get_llm(provider: str = settings.DEFAULT_LLM_PROVIDER, model: str = None, te
     """Returns the requested LLM instance."""
     
     if provider == "groq":
-        # Default to llama3-8b for fast free generation
         model_name = model or "openai/gpt-oss-20b"
         return ChatGroq(api_key=settings.GROQ_API_KEY, model_name=model_name, temperature=temperature)
         
     elif provider == "openrouter":
-        # OpenRouter uses the OpenAI SDK format
-        model_name = model or "meta-llama/llama-3-8b-instruct:free"
+        model_name = model or "google/gemma-4-31b-it:free"
         return ChatOpenAI(
             openai_api_key=settings.OPENROUTER_API_KEY, 
             openai_api_base="https://openrouter.ai/api/v1",
@@ -30,7 +28,6 @@ def get_llm(provider: str = settings.DEFAULT_LLM_PROVIDER, model: str = None, te
 
 def get_vision_llm():
     """Returns a Vision-capable LLM for image understanding."""
-    # Gemini 1.5 Flash is free, fast, and great at reading charts/diagrams
     return ChatGoogleGenerativeAI(
         model="gemini-1.5-flash", 
         google_api_key=settings.GEMINI_API_KEY,
