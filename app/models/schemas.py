@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import List, Optional, Union
 
 # --- EXISTING CHAT REQUEST ---
 class ChatRequest(BaseModel):
@@ -11,7 +11,9 @@ class ChatRequest(BaseModel):
     use_okf: bool = False
     rag_version: Optional[str] = "v7" 
     llm_provider: Optional[str] = "groq"
-    document_name: Optional[str] = None
+    decision_provider: Optional[str] = "groq"
+    decision_model: Optional[str] = None
+    document_name: Optional[Union[str, List[str]]] = None
 
 # --- NEW OKF SCHEMAS ---
 class OKFTriple(BaseModel):

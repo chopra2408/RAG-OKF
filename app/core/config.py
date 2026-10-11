@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     
     # Defaults
     DEFAULT_LLM_PROVIDER: str = "groq"
-    DEFAULT_EMBED_PROVIDER: str = "huggingface"
+    DEFAULT_EMBED_PROVIDER: str = "local"
 
     class Config:
         env_file = ".env"
