@@ -11,9 +11,8 @@ from app.services.llm_factory import get_llm
 from app.services.vector_store import get_vector_store
 from app.services.reranker import rerank_documents
 from app.services.fusion import reciprocal_rank_fusion
-from app.services.okf_service import OKF_STORAGE_FILE
+from app.services.okf_service import OKF_STORAGE_FILE, entity_matches_triple
 from app.services.sql_tool import get_database_schema, execute_sql_query
-from app.graphs.v7_master_rag import entity_matches_triple
 from app.services.jev_engine import get_jev_engine
 
 import sqlite3
@@ -25,24 +24,24 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 def supervisor_node(state: AgentState):
     query = state["messages"][-1].content
     print(f"\n========================================================")
-    print(f"[V8-SUPERVISOR] 🧠 Analyzing Query Intent via JEV: '{query}'")
+    print(f"[V8-SUPERVISOR] Analyzing Query Intent via JEV: '{query}'")
     print(f"========================================================")
     
     schema_info = get_database_schema()
     
-    # ⚡ Launch Modular System 1 Decision Engine
+    # Launch Modular System 1 Decision Engine (Local Ollama llama3.2:3b by default)
     jev_engine = get_jev_engine(
-        provider=state.get("decision_provider", "groq"),
-        model=state.get("decision_model")
+        provider=state.get("decision_provider", "ollama"),
+        model=state.get("decision_model", "llama3.2:3b")
     )
     
     plan = jev_engine.classify_intent(query, schema_info)
     
-    print(f"[V8-SUPERVISOR] 🚀 Spawning Agents -> RAG: {plan.get('needs_rag')} | OKF: {plan.get('needs_okf')} | SQL: {plan.get('needs_sql')}")
+    print(f"[V8-SUPERVISOR] Spawning Agents -> RAG: {plan.get('needs_rag')} | OKF: {plan.get('needs_okf')} | SQL: {plan.get('needs_sql')}")
     if plan.get("sql_query"):
-        print(f"[V8-SUPERVISOR] 🟠 SQL Target: {plan.get('sql_query')}")
+        print(f"[V8-SUPERVISOR] SQL Target: {plan.get('sql_query')}")
     if plan.get("search_queries"):
-        print(f"[V8-SUPERVISOR] 🔵 RAG Target: {plan.get('search_queries')}")
+        print(f"[V8-SUPERVISOR] RAG Target: {plan.get('search_queries')}")
     
     return {
         "needs_rag": plan.get("needs_rag", True),
@@ -73,7 +72,7 @@ def route_agents(state: AgentState):
     explicit_doc_mention = any(word in query for word in ["document", "pdf", "file", "report", "text", "context", "notes", "policy", "review"])
     
     if needs_sql and not has_docs and not explicit_doc_mention:
-        print("[V8-ROUTER] 🧠 Smart Override: Pure DB/analytical query detected. Suppressing RAG & OKF.")
+        print("[V8-ROUTER] Smart Override: Pure DB/analytical query detected. Suppressing RAG & OKF.")
         needs_rag = False
         needs_okf = False
     # --------------------------------
@@ -90,7 +89,7 @@ def route_agents(state: AgentState):
         # Failsafe
         active_agents.append("rag_agent")
         
-    print(f"[V8-ROUTER] 🔀 Launching parallel execution across: {active_agents}")
+    print(f"[V8-ROUTER] Launching parallel execution across: {active_agents}")
     return active_agents
 
 # ==========================================
@@ -98,7 +97,7 @@ def route_agents(state: AgentState):
 # ==========================================
 
 def okf_agent(state: AgentState):
-    print(f"\n[OKF-AGENT] 🟣 Searching Knowledge Graph for entities: {state.get('entities')}...")
+    print(f"\n[OKF-AGENT] Searching Knowledge Graph for entities: {state.get('entities')}...")
     doc_names = state.get("document_names", [])
     entities = state.get("entities", [])
     
@@ -123,14 +122,14 @@ def okf_agent(state: AgentState):
                             break
                                 
     if okf_triples:
-        print(f"[OKF-AGENT] ✅ Found {len(okf_triples)} facts.")
+        print(f"[OKF-AGENT] Found {len(okf_triples)} facts.")
         return {"context_blocks": ["--- VERIFIED KNOWLEDGE GRAPH FACTS ---\n" + "\n".join(okf_triples)]}
     
-    print("[OKF-AGENT] ℹ️ No facts found.")
+    print("[OKF-AGENT] No facts found.")
     return {"context_blocks": []}
 
 def rag_agent(state: AgentState):
-    print(f"\n[RAG-AGENT] 🔵 Executing Hybrid Vector + BM25 Search...")
+    print(f"\n[RAG-AGENT] Executing Hybrid Vector + BM25 Search...")
     queries = state.get("search_queries") or [state["messages"][-1].content]
     doc_names = state.get("document_names", [])
     
@@ -195,14 +194,14 @@ def rag_agent(state: AgentState):
     rag_text = [f"[Page {doc.metadata.get('page', doc.metadata.get('chunk_id', '?'))}]: {doc.page_content}" for doc in best_docs]
         
     if rag_text:
-        print(f"[RAG-AGENT] ✅ Found {len(rag_text)} semantic documents.")
+        print(f"[RAG-AGENT] Found {len(rag_text)} semantic documents.")
         return {"context_blocks": ["--- RETRIEVED DOCUMENT TEXT ---\n" + "\n\n".join(rag_text)]}
     
-    print("[RAG-AGENT] ℹ️ No documents found.")
+    print("[RAG-AGENT] No documents found.")
     return {"context_blocks": []}
 
 def sql_agent(state: AgentState):
-    print(f"\n[SQL-AGENT] 🟠 Data Analyst Mode Executing...")
+    print(f"\n[SQL-AGENT] Data Analyst Mode Executing...")
     
     query = state["messages"][-1].content
     provider = state.get("llm_provider", "groq") # We can use the primary provider
@@ -211,7 +210,7 @@ def sql_agent(state: AgentState):
     analyst = DataAnalystAgent(provider=provider)
     
     analysis_result = analyst.analyze(query)
-    print(f"[SQL-AGENT] ✅ Analysis execution complete.")
+    print(f"[SQL-AGENT] Analysis execution complete.")
     
     return {"context_blocks": [analysis_result]}
 
@@ -220,7 +219,7 @@ def sql_agent(state: AgentState):
 # ==========================================
 def synthesizer_node(state: AgentState):
     print(f"\n========================================================")
-    print(f"[V8-SYNTHESIZER] 🟢 Compiling insights from parallel agents...")
+    print(f"[V8-SYNTHESIZER] Compiling insights from parallel agents...")
     
     context_blocks = state.get("context_blocks", [])
     final_context = "\n\n".join(context_blocks)

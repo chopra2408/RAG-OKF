@@ -13,16 +13,16 @@ class JevIntentPlan(BaseModel):
     sql_query: str = Field(description="Precise SQLite query for Data Analyst if needed.")
 
 class JevEngine:
-    def __init__(self, provider: str = "groq", model: str = None):
+    def __init__(self, provider: str = "ollama", model: str = None):
         self.provider = provider
         # Defaults optimized for fast System 1 logic
         if not model:
-            self.model = "qwen2:1.5b" if provider == "ollama" else "openai/gpt-oss-20b"
+            self.model = "llama3.2:3b" if provider == "ollama" else "openai/gpt-oss-20b"
         else:
             self.model = model
             
-        print(f"[JEV-ENGINE] ⚡ Initializing System-1 Router via {self.provider.upper()} ({self.model})")
-        self.llm = get_llm(provider=self.provider, model=self.model, temperature=0.0)
+        print(f"[JEV-ENGINE] Initializing System-1 Router via {self.provider.upper()} ({self.model})")
+        self.llm = get_llm(provider=self.provider, model=self.model, temperature=0.0, format="json")
         self.parser = JsonOutputParser(pydantic_object=JevIntentPlan)
 
     def classify_intent(self, query: str, schema_info: str) -> dict:
@@ -42,21 +42,25 @@ DATABASE SCHEMA (For SQL):
             chain = self.llm | self.parser
             plan = chain.invoke([HumanMessage(content=prompt)])
             
-            # 🛑 1.5B/Small models sometimes output valid JSON structure but miss keys (None)
+            # Unnest if model wrapped fields in a schema "properties" object
+            if isinstance(plan, dict) and "properties" in plan and isinstance(plan["properties"], dict):
+                plan = plan["properties"]
+
+            # Small models sometimes output valid JSON structure but miss keys (None)
             if plan.get("needs_rag") is None or plan.get("needs_sql") is None:
                 raise ValueError("Model output missing critical boolean keys.")
                 
             return plan
         except Exception as e:
-            print(f"[JEV-ENGINE] ⚠️ Primary provider ({self.provider}) failed or returned invalid format: {e}")
+            print(f"[JEV-ENGINE] Primary provider ({self.provider}) failed or returned invalid format: {e}")
             
-            # 🔄 Dynamic Fallback Logic
+            # Dynamic Fallback Logic to Cloud
             if self.provider != "groq":
-                print(f"[JEV-ENGINE] 🔄 Dynamically switching to Fallback Cloud Provider (GROQ / openai/gpt-oss-20b)...")
-                fallback_engine = JevEngine(provider="groq")
+                print(f"[JEV-ENGINE] Dynamically switching to Fallback Cloud Provider (GROQ / openai/gpt-oss-20b)...")
+                fallback_engine = JevEngine(provider="groq", model="openai/gpt-oss-20b")
                 return fallback_engine.classify_intent(query, schema_info)
                 
-            print(f"[JEV-ENGINE] ⚠️ Hard Fallback triggered: Using default safe plan.")
+            print(f"[JEV-ENGINE] Hard Fallback triggered: Using default safe plan.")
             return {
                 "needs_rag": True,
                 "needs_okf": True,
@@ -66,5 +70,5 @@ DATABASE SCHEMA (For SQL):
                 "sql_query": ""
             }
 
-def get_jev_engine(provider: str = "groq", model: str = None) -> JevEngine:
+def get_jev_engine(provider: str = "ollama", model: str = None) -> JevEngine:
     return JevEngine(provider=provider, model=model)

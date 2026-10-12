@@ -124,3 +124,35 @@ def generate_markdown_vault(full_text: str, filename: str):
         
     except Exception as e:
         print(f"[OKF VAULT] ❌ Failed to generate Vault Markdown: {e}")
+
+def entity_matches_triple(entity: str, subject: str, obj: str) -> bool:
+    """
+    Robust semantic matcher for entities against knowledge graph triples.
+    Catches exact matches, substrings, plural/singular forms, and morphological prefixes.
+    """
+    import re
+    e_norm = entity.lower().strip()
+    s_norm = subject.lower().strip()
+    o_norm = obj.lower().strip()
+    
+    # 1. Direct containment
+    if e_norm in s_norm or e_norm in o_norm:
+        return True
+    if s_norm in e_norm or o_norm in e_norm:
+        return True
+        
+    # 2. Token overlap
+    stop_words = {"the", "a", "an", "in", "on", "at", "for", "of", "to", "and", "is", "are", "with", "from", "by"}
+    e_tokens = {w for w in re.findall(r'\w+', e_norm) if len(w) > 2 and w not in stop_words}
+    if not e_tokens:
+        return False
+        
+    s_tokens = set(re.findall(r'\w+', s_norm))
+    o_tokens = set(re.findall(r'\w+', o_norm))
+    target_tokens = s_tokens | o_tokens
+    
+    # Exact word overlap
+    if e_tokens & target_tokens:
+        return True
+        
+    return False
