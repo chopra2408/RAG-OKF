@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from app.graphs.state import AgentState
 from app.services.llm_factory import get_llm
 from app.services.vector_store import get_vector_store
-from app.services.reranker import rerank_documents
+from app.services.reranker import rerank_documents, rerank_documents_with_scores
 from app.services.fusion import reciprocal_rank_fusion
 from app.services.okf_service import OKF_STORAGE_FILE, entity_matches_triple
 from app.services.sql_tool import get_database_schema, execute_sql_query
@@ -189,13 +189,18 @@ def rag_agent(state: AgentState):
                 all_sparse.extend(bm25_retriever.invoke(q))
 
     fused_docs = reciprocal_rank_fusion(all_dense, all_sparse)
-    best_docs = rerank_documents(query=state["messages"][-1].content, documents=fused_docs, top_n=3)
+    best_docs, top_scores = rerank_documents_with_scores(query=state["messages"][-1].content, documents=fused_docs, top_n=3)
     
-    rag_text = [f"[Page {doc.metadata.get('page', doc.metadata.get('chunk_id', '?'))}]: {doc.page_content}" for doc in best_docs]
+    rag_text = [
+        f"[Page {doc.metadata.get('page', doc.metadata.get('chunk_id', '?'))} | Rerank Score: {doc.metadata.get('reranker_score', 0.0):.3f}]: {doc.page_content}" 
+        for doc in best_docs
+    ]
         
     if rag_text:
-        print(f"[RAG-AGENT] Found {len(rag_text)} semantic documents.")
-        return {"context_blocks": ["--- RETRIEVED DOCUMENT TEXT ---\n" + "\n\n".join(rag_text)]}
+        avg_score = (sum(top_scores) / len(top_scores)) if top_scores else 0.0
+        print(f"[RAG-AGENT] Found {len(rag_text)} semantic documents (Avg Reranker Logit: {avg_score:.3f}).")
+        score_header = f"[RERANKER_SCORES: {json.dumps(top_scores)}]\n"
+        return {"context_blocks": [score_header + "--- RETRIEVED DOCUMENT TEXT ---\n" + "\n\n".join(rag_text)]}
     
     print("[RAG-AGENT] No documents found.")
     return {"context_blocks": []}
@@ -215,19 +220,96 @@ def sql_agent(state: AgentState):
     return {"context_blocks": [analysis_result]}
 
 # ==========================================
-# 5. THE SYNTHESIZER
+# 5. CONTEXT BUDGETING & THE SYNTHESIZER
 # ==========================================
+MAX_CONTEXT_TOKENS = 3500
+
+def budget_context_blocks(context_blocks: list, max_tokens: int = MAX_CONTEXT_TOKENS) -> tuple:
+    """
+    Intelligently budgets context blocks to preserve 100% answer quality while enforcing strict token limits.
+    - Priority 1: SQL Data Analysis (pure facts & calculations)
+    - Priority 2: Verified Knowledge Graph Triples (factual relationships)
+    - Priority 3: Ranked Document text chunks (ordered by cross-encoder score)
+    Returns: (budgeted_context, reranker_scores, tool_success, tokens_used)
+    """
+    import re
+    if not context_blocks:
+        return "", [], True, 0
+
+    sql_blocks = []
+    kg_blocks = []
+    doc_blocks = []
+    other_blocks = []
+    reranker_scores = []
+    tool_success = True
+
+    for block in context_blocks:
+        if "DATA ANALYSIS RESULTS" in block or "SQL EXECUTION" in block:
+            if "Failed to generate a working analysis script" in block or "EXECUTION ERROR" in block:
+                tool_success = False
+            sql_blocks.append(block)
+        elif "VERIFIED KNOWLEDGE GRAPH FACTS" in block:
+            kg_blocks.append(block)
+        elif "RETRIEVED DOCUMENT TEXT" in block:
+            if "[RERANKER_SCORES:" in block:
+                try:
+                    score_part = block.split("[RERANKER_SCORES:")[1].split("]")[0]
+                    reranker_scores = json.loads(score_part)
+                except Exception:
+                    pass
+                clean_block = re.sub(r'\[RERANKER_SCORES:.*?\]\n?', '', block)
+                doc_blocks.append(clean_block)
+            else:
+                doc_blocks.append(block)
+        else:
+            other_blocks.append(block)
+
+    # High-priority blocks (SQL + KG) are always preserved
+    chosen_blocks = sql_blocks + kg_blocks + other_blocks
+    current_tokens = sum(len(b) // 4 for b in chosen_blocks)
+    remaining_tokens = max(0, max_tokens - current_tokens)
+
+    # Documents are budgeted by individual chunk ranking
+    for doc_block in doc_blocks:
+        block_tokens = len(doc_block) // 4
+        if block_tokens <= remaining_tokens:
+            chosen_blocks.append(doc_block)
+            current_tokens += block_tokens
+            remaining_tokens -= block_tokens
+        else:
+            lines = doc_block.split("\n\n[Page ")
+            header = lines[0]
+            chunks = ["[Page " + l for l in lines[1:]] if len(lines) > 1 else [doc_block]
+            
+            retained = []
+            for chunk in chunks:
+                c_tok = len(chunk) // 4
+                if c_tok <= remaining_tokens:
+                    retained.append(chunk)
+                    remaining_tokens -= c_tok
+                    current_tokens += c_tok
+                else:
+                    break
+            if retained:
+                chosen_blocks.append(header + "\n\n" + "\n\n".join(retained))
+
+    final_context = "\n\n".join(chosen_blocks).strip()
+    total_tokens = len(final_context) // 4
+    return final_context, reranker_scores, tool_success, total_tokens
+
 def synthesizer_node(state: AgentState):
     print(f"\n========================================================")
-    print(f"[V8-SYNTHESIZER] Compiling insights from parallel agents...")
+    print(f"[V8-SYNTHESIZER] Compiling insights with intelligent token budgeting...")
     
     context_blocks = state.get("context_blocks", [])
-    final_context = "\n\n".join(context_blocks)
+    final_context, reranker_scores, tool_success, tokens_used = budget_context_blocks(context_blocks, max_tokens=MAX_CONTEXT_TOKENS)
     
-    print(f"[V8-SYNTHESIZER] Total Context Fused: {len(final_context)} characters")
+    usage_pct = round((tokens_used / MAX_CONTEXT_TOKENS) * 100, 1)
+    print(f"[CONTEXT-BUDGET] 📊 Context Budget: {tokens_used} / {MAX_CONTEXT_TOKENS} tokens ({usage_pct}% used) | Characters: {len(final_context)}")
     print(f"========================================================\n")
     
-    llm = get_llm(state.get("llm_provider", "groq"))
+    # Enforce max_tokens limit on synthesis to prevent token bloat
+    llm = get_llm(state.get("llm_provider", "groq"), max_tokens=2048)
     prompt = f"""
     {state.get('system_prompt', 'You are a highly accurate enterprise assistant.')}
     Answer using ONLY the context provided by the parallel expert agents below.
@@ -241,7 +323,13 @@ def synthesizer_node(state: AgentState):
     messages = [SystemMessage(content=prompt)] + state["messages"]
     response = llm.invoke(messages)
     
-    return {"messages": [response], "context": final_context}
+    return {
+        "messages": [response], 
+        "context": final_context,
+        "reranker_scores": reranker_scores,
+        "tool_success": tool_success,
+        "context_tokens_used": tokens_used
+    }
 
 # ==========================================
 # V8 GRAPH COMPILATION

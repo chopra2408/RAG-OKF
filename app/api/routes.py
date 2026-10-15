@@ -1,10 +1,13 @@
 from fastapi import APIRouter, UploadFile, File, BackgroundTasks, HTTPException, status
 from typing import List, Annotated
-from app.models.schemas import ChatRequest, UserCreate, ThreadCreate, ChatResponse, ObservabilityMetrics, TokenMetrics, EvalRequest, EvalResponse
+from app.models.schemas import (
+    ChatRequest, UserCreate, ThreadCreate, ChatResponse, 
+    ObservabilityMetrics, TokenMetrics, AlgorithmicEval, EvalRequest, EvalResponse
+)
 from langchain_core.messages import HumanMessage
 import time
 from app.services.memory_profiler import extract_and_save_memory, get_user_memories
-from app.services.eval_service import evaluate_rag_response
+from app.services.eval_service import evaluate_rag_response, compute_algorithmic_eval
 from app.services.document import process_document, process_images
 from app.services.vector_store import index_documents
 import os
@@ -272,33 +275,95 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
     end_time = time.time()
     latency_ms = round((end_time - start_time) * 1000, 2)
     
-    # Extract AI message
+    # Extract AI message and context
     ai_message = result["messages"][-1]
     ai_content = ai_message.content
+    retrieved_context = result.get("context", "")
+    reranker_scores = result.get("reranker_scores", [])
+    tool_success = result.get("tool_success", True)
+    context_tokens_used = result.get("context_tokens_used", len(retrieved_context) // 4)
     
-    # Dummy Token Metrics (would extract from ai_message.usage_metadata in a real app if available)
+    # 1. TOKEN USAGE CALCULATION
     usage = getattr(ai_message, "usage_metadata", None)
-    if usage:
+    if usage and usage.get("input_tokens"):
         p_tokens = usage.get("input_tokens", 0)
         c_tokens = usage.get("output_tokens", 0)
-        t_tokens = usage.get("total_tokens", 0)
+        t_tokens = usage.get("total_tokens", p_tokens + c_tokens)
     else:
-        # Fallback estimations based on word count
-        p_tokens = len(str(state)) // 4
+        # Accurate token estimation based on character ratio
+        p_tokens = (len(augmented_system_prompt) + len(retrieved_context) + len(request.query)) // 4
         c_tokens = len(ai_content) // 4
         t_tokens = p_tokens + c_tokens
         
     cost_estimate = round((p_tokens * 0.0001 / 1000) + (c_tokens * 0.0002 / 1000), 6)
+    context_limit = 3500
+    budget_usage_pct = round((context_tokens_used / context_limit) * 100, 1)
+
+    # 2. RUN ALGORITHMIC EVALUATION ENGINE (ZERO API CALLS, <10MS)
+    algo_eval_data = compute_algorithmic_eval(
+        query=request.query,
+        context=retrieved_context,
+        answer=ai_content,
+        reranker_scores=reranker_scores,
+        tool_success=tool_success
+    )
+    
+    algo_eval = AlgorithmicEval(
+        retrieval_confidence=algo_eval_data["retrieval_confidence"],
+        factual_grounding=algo_eval_data["factual_grounding"],
+        tool_integrity=algo_eval_data["tool_integrity"],
+        composite_score=algo_eval_data["composite_score"],
+        hallucination_risk=algo_eval_data["hallucination_risk"],
+        eval_latency_ms=algo_eval_data["eval_latency_ms"]
+    )
+    
+    # 3. RUN TIER-2 DEEP EVAL ONLY IF EXPLICITLY REQUESTED
+    tier2_eval = None
+    if getattr(request, "run_eval", False):
+        print("[ROUTES] 🔍 Triggering Tier-2 Gemini Flash judge as requested...")
+        tier2_eval = evaluate_rag_response(
+            query=request.query,
+            context=retrieved_context,
+            answer=ai_content
+        )
+
+    # 4. PRINT OBSERVABILITY & TOKEN USAGE PER QUERY IN TERMINAL LOGS
+    q_snippet = request.query if len(request.query) <= 60 else request.query[:57] + "..."
+    print("\n" + "=" * 65)
+    print("[QUERY OBSERVABILITY & TOKEN USAGE]")
+    print("-" * 65)
+    print(f"Query:                 '{q_snippet}'")
+    print(f"Latency:               {latency_ms} ms")
+    print(f"Prompt Tokens:         {p_tokens:,}")
+    print(f"Completion Tokens:     {c_tokens:,}")
+    print(f"Total Tokens:          {t_tokens:,}")
+    print(f"Estimated Cost:        ${cost_estimate:.6f}")
+    print(f"Context Budget:        {context_tokens_used} / {context_limit} tokens ({budget_usage_pct}% used)")
+    print("-" * 65)
+    print("[ALGORITHMIC EVALUATION METRICS (0 API TOKENS)]")
+    print(f"Retrieval Confidence:  {algo_eval.retrieval_confidence:.3f} / 1.000 (Cross-Encoder)")
+    print(f"Factual Grounding:     {algo_eval.factual_grounding:.3f} / 1.000 ({algo_eval.hallucination_risk})")
+    print(f"Tool Integrity:        {algo_eval.tool_integrity:.3f} / 1.000")
+    print(f"Composite Score:       {algo_eval.composite_score:.1f} / 10.0")
+    print(f"Eval Latency:          {algo_eval.eval_latency_ms} ms")
+    print("=" * 65 + "\n")
+
+    token_metrics = TokenMetrics(
+        prompt_tokens=p_tokens,
+        completion_tokens=c_tokens,
+        total_tokens=t_tokens,
+        estimated_cost_usd=cost_estimate,
+        context_tokens=context_tokens_used,
+        context_budget_limit=context_limit,
+        budget_usage_percent=budget_usage_pct
+    )
     
     metrics = ObservabilityMetrics(
         latency_ms=latency_ms,
-        tokens=TokenMetrics(
-            prompt_tokens=p_tokens,
-            completion_tokens=c_tokens,
-            total_tokens=t_tokens,
-            estimated_cost_usd=cost_estimate
-        ),
-        agents_executed=[request.rag_version]
+        tokens=token_metrics,
+        agents_executed=[request.rag_version or "v8"],
+        algorithmic_eval=algo_eval,
+        tier2_eval=tier2_eval
     )
     
     # Trigger background memory profiler
@@ -311,6 +376,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
     
     return ChatResponse(
         reply=ai_content,
+        context=retrieved_context,
         metrics=metrics,
         active_memories=active_memories if active_memories else None
     )

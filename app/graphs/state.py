@@ -32,3 +32,8 @@ class AgentState(TypedDict, total=False):
     # Legacy Self-Correction Fields (V5)
     generation_retries: int 
     feedback: str
+
+    # Observability & Evaluation State
+    reranker_scores: List[float]
+    tool_success: bool
+    context_tokens_used: int
