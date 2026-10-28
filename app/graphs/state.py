@@ -2,6 +2,20 @@ from typing import TypedDict, List, Annotated
 from langchain_core.messages import BaseMessage
 from operator import add
 
+def merge_context_blocks(existing: list, update: list) -> list:
+    """
+    Custom reducer for context_blocks:
+    Allows parallel agents to append blocks concurrently, while allowing supervisor
+    to cleanly reset the context blocks at the start of a new conversational turn.
+    """
+    if update is None:
+        return existing or []
+    if not isinstance(update, list):
+        update = [update]
+    if "__RESET__" in update:
+        return [x for x in update if x != "__RESET__"]
+    return (existing or []) + update
+
 class AgentState(TypedDict, total=False):
     # Core Chat & Execution
     messages: Annotated[List[BaseMessage], add]
@@ -12,8 +26,11 @@ class AgentState(TypedDict, total=False):
     llm_provider: str
     decision_provider: str
     decision_model: str
+    enhancer_provider: str
     
-    # Query Analysis & Routing
+    # Query Analysis, Enhancement & Routing
+    enhanced_query: str
+    is_follow_up: bool
     search_queries: List[str]
     entities: List[str]
     sql_query: str
@@ -23,8 +40,7 @@ class AgentState(TypedDict, total=False):
     use_okf: bool
     
     # V8 Parallel Orchestrator State
-    # Annotated with `add` so parallel agents safely append context blocks simultaneously
-    context_blocks: Annotated[List[str], add]
+    context_blocks: Annotated[List[str], merge_context_blocks]
     needs_rag: bool
     needs_okf: bool
     needs_sql: bool

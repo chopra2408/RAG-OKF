@@ -48,11 +48,10 @@ def process_document(file_path: str):
                 import re
                 table_name = re.sub(r'\W+', '_', filename.lower()).strip('_')
                 
-                # Save to our memory.db
-                import sqlite3
-                conn = sqlite3.connect("memory.db")
-                df.to_sql(table_name, conn, if_exists="replace", index=False)
-                conn.close()
+                # Save to our memory.db using pooled SQLAlchemy engine
+                from app.core.db import engine
+                df.to_sql(table_name, engine, if_exists="replace", index=False)
+
                 
                 # Create a "Pointer" for the Vector DB so the LLM knows it exists!
                 columns = ", ".join(df.columns.tolist())

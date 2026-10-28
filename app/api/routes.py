@@ -1,8 +1,11 @@
-from fastapi import APIRouter, UploadFile, File, BackgroundTasks, HTTPException, status
-from typing import List, Annotated
+from fastapi import APIRouter, UploadFile, File, BackgroundTasks, HTTPException, status, Depends, Query, Request
+from fastapi.security import OAuth2PasswordRequestForm
+from typing import List, Optional, Union, Dict, Any
 from app.models.schemas import (
     ChatRequest, UserCreate, ThreadCreate, ChatResponse, 
-    ObservabilityMetrics, TokenMetrics, AlgorithmicEval, EvalRequest, EvalResponse
+    ObservabilityMetrics, TokenMetrics, AlgorithmicEval, EvalRequest, EvalResponse,
+    ApiKeyCreate, ApiKeyResponse, DocumentResponse, ThreadHistoryResponse,
+    UserSignup, UserLogin, TokenResponse, UserProfile, QueryEnhanceRequest, QueryEnhanceResponse
 )
 from langchain_core.messages import HumanMessage
 import time
@@ -10,12 +13,18 @@ from app.services.memory_profiler import extract_and_save_memory, get_user_memor
 from app.services.eval_service import evaluate_rag_response, compute_algorithmic_eval
 from app.services.document import process_document, process_images
 from app.services.vector_store import index_documents
+from app.services.query_enhancer import get_query_enhancer
 import os
 import shutil
 import uuid
 from app.services.okf_service import extract_okf_from_text
-from app.core.db import get_db_session, UserModel, ThreadModel
+from app.core.db import get_db_session, UserModel, ThreadModel, DocumentModel, ApiKeyModel, UserMemoryModel
+from app.core.auth import (
+    generate_api_key, hash_api_key, mask_api_key, require_api_key, optional_api_key,
+    hash_password, verify_password, create_access_token, get_current_user, require_authenticated_user
+)
 from sqlalchemy.exc import IntegrityError
+
 
 # ========================================================
 # LAZY GRAPH REGISTRY (Eliminates Cold Start Bottleneck)
@@ -86,7 +95,7 @@ def _safe_filename(filename: str | None) -> str:
 
     return safe_name
 
-def process_and_index(file_path: str, filename: str):
+def process_and_index(file_path: str, filename: str, doc_id: Optional[str] = None):
     try:
         print(f"--- STARTING INGESTION FOR {filename} ---")
 
@@ -95,8 +104,21 @@ def process_and_index(file_path: str, filename: str):
         image_chunks = process_images(file_path)
         all_chunks = text_chunks + image_chunks
 
+        ext = os.path.splitext(file_path)[1].lower()
+        sql_table = None
+        if ext in [".xlsx", ".csv"]:
+            import re
+            sql_table = re.sub(r'\W+', '_', filename.lower()).strip('_')
+
         if not all_chunks:
             print(f"WARNING: Could not extract any text or images from {filename}.")
+            if doc_id:
+                with get_db_session() as session:
+                    doc = session.query(DocumentModel).filter(DocumentModel.id == doc_id).first()
+                    if doc:
+                        doc.status = "FAILED"
+                        doc.error_message = "No text or image content extracted from file."
+                        session.commit()
             return
 
         # 1. PUSH TO PINECONE
@@ -114,15 +136,195 @@ def process_and_index(file_path: str, filename: str):
             page = chunk.metadata.get("page", chunk.metadata.get("chunk_id", 0))
             extract_okf_from_text(chunk.page_content[:500], filename, page)
 
-        print(f"--- SUCCESSFULLY INDEXED {filename} ---")
+        if doc_id:
+            with get_db_session() as session:
+                doc = session.query(DocumentModel).filter(DocumentModel.id == doc_id).first()
+                if doc:
+                    doc.status = "INDEXED"
+                    doc.chunk_count = len(all_chunks)
+                    if sql_table:
+                        doc.sql_table_name = sql_table
+                    session.commit()
+
+        print(f"--- SUCCESSFULLY INDEXED {filename} ({len(all_chunks)} chunks) ---")
         
     except Exception as exc:
         import traceback
         print(f"ERROR indexing {filename}: {exc}")
         traceback.print_exc()
+        if doc_id:
+            try:
+                with get_db_session() as session:
+                    doc = session.query(DocumentModel).filter(DocumentModel.id == doc_id).first()
+                    if doc:
+                        doc.status = "FAILED"
+                        doc.error_message = str(exc)
+                        session.commit()
+            except Exception as dbe:
+                print(f"Failed to record indexing failure in DB: {dbe}")
+
+# ========================================================
+# 1. USER AUTHENTICATION & OAUTH2 APIS
+# ========================================================
+@router.post("/auth/signup", response_model=TokenResponse)
+async def signup(request: UserSignup):
+    """Registers a new user, hashes password with bcrypt, and issues a JWT token."""
+    with get_db_session() as session:
+        # Check if username or email already exists
+        existing_user = session.query(UserModel).filter(
+            (UserModel.username == request.username) | 
+            ((UserModel.email == request.email) if request.email else False)
+        ).first()
+        if existing_user:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Username or email is already registered."
+            )
+
+        user_id = str(uuid.uuid4())
+        hashed_pwd = hash_password(request.password)
+        
+        user = UserModel(
+            id=user_id,
+            username=request.username,
+            email=request.email,
+            hashed_password=hashed_pwd,
+            role="user",
+            is_active=1
+        )
+        session.add(user)
+        session.commit()
+        print(f"[AUTH] [SIGNUP] Successfully registered user: '{request.username}' (ID: {user_id})")
+
+        token = create_access_token({"sub": user_id, "username": request.username, "role": "user"})
+        return TokenResponse(
+            access_token=token,
+            token_type="bearer",
+            user_id=user_id,
+            username=request.username,
+            email=request.email,
+            role="user"
+        )
+
+@router.post("/auth/login", response_model=TokenResponse)
+async def login(request: UserLogin):
+    """Authenticates a user via JSON credentials and returns a signed JWT access token."""
+    with get_db_session() as session:
+        user = session.query(UserModel).filter(
+            (UserModel.username == request.username_or_email) | 
+            (UserModel.email == request.username_or_email)
+        ).first()
+
+        if not user or not user.hashed_password or not verify_password(request.password, user.hashed_password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid username/email or password.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if not user.is_active:
+            raise HTTPException(status_code=403, detail="User account is deactivated.")
+
+        token = create_access_token({"sub": user.id, "username": user.username, "role": user.role or "user"})
+        print(f"[AUTH] [LOGIN] User '{user.username}' logged in successfully via JWT.")
+        return TokenResponse(
+            access_token=token,
+            token_type="bearer",
+            user_id=user.id,
+            username=user.username,
+            email=user.email,
+            role=user.role or "user"
+        )
+
+@router.post("/auth/token", response_model=TokenResponse)
+async def oauth_token_endpoint(form_data: OAuth2PasswordRequestForm = Depends()):
+    """Standard OAuth2 Password Grant endpoint (compatible with OpenAPI / Swagger UI Authorize button)."""
+    with get_db_session() as session:
+        user = session.query(UserModel).filter(
+            (UserModel.username == form_data.username) | 
+            (UserModel.email == form_data.username)
+        ).first()
+
+        if not user or not user.hashed_password or not verify_password(form_data.password, user.hashed_password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect username or password.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        token = create_access_token({"sub": user.id, "username": user.username, "role": user.role or "user"})
+        return TokenResponse(
+            access_token=token,
+            token_type="bearer",
+            user_id=user.id,
+            username=user.username,
+            email=user.email,
+            role=user.role or "user"
+        )
+
+@router.get("/auth/me", response_model=UserProfile)
+async def get_current_user_profile(auth_info: dict = Depends(get_current_user)):
+    """Returns the authenticated user's profile and active thread/doc metrics."""
+    user_id = auth_info.get("user_id")
+    if not user_id or user_id == "guest_user":
+        return UserProfile(
+            id="guest_user",
+            username="guest",
+            email=None,
+            role="guest",
+            is_active=True,
+            thread_count=0,
+            document_count=0
+        )
+
+    with get_db_session() as session:
+        user = session.query(UserModel).filter(UserModel.id == user_id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        return UserProfile(
+            id=user.id,
+            username=user.username,
+            email=user.email,
+            role=user.role or "user",
+            is_active=bool(user.is_active),
+            created_at=str(user.created_at) if user.created_at else None,
+            thread_count=len(user.threads),
+            document_count=len(user.documents)
+        )
+
+@router.post("/query/enhance", response_model=QueryEnhanceResponse)
+async def test_query_enhancement(
+    request: QueryEnhanceRequest,
+    auth_user: dict = Depends(require_authenticated_user)
+):
+    """
+    Query Optimizer & Enhancer endpoint:
+    De-contextualizes follow-up questions using conversation history,
+    decomposes multi-part questions, and generates BM25 + dense search queries.
+    """
+    enhancer = get_query_enhancer(provider=request.provider or "ollama")
+    plan = enhancer.enhance(
+        query=request.query,
+        messages=request.history or [],
+        generate_hyde=bool(request.generate_hyde)
+    )
+    return QueryEnhanceResponse(
+        original_query=request.query,
+        standalone_query=plan.standalone_query,
+        search_queries=plan.search_queries,
+        entities=plan.entities,
+        is_follow_up=plan.is_follow_up,
+        intent=plan.intent,
+        hypothetical_answer=plan.hypothetical_answer
+    )
 
 @router.post("/users")
-async def create_user(request: UserCreate):
+async def create_user(
+    request: UserCreate,
+    auth_user: dict = Depends(require_authenticated_user)
+):
+    """Legacy endpoint to create bare user without password (protected)."""
     with get_db_session() as session:
         user_id = str(uuid.uuid4())
         user = UserModel(id=user_id, username=request.username, long_term_context="")
@@ -137,14 +339,19 @@ async def create_user(request: UserCreate):
 
 # --- 2. CREATE THREAD API ---
 @router.post("/threads")
-async def create_thread(request: ThreadCreate):
+async def create_thread(
+    request: ThreadCreate,
+    auth_user: dict = Depends(require_authenticated_user)
+):
+    """Creates a new chat thread for the authenticated user."""
     with get_db_session() as session:
-        user = session.query(UserModel).filter(UserModel.id == request.user_id).first()
+        target_user_id = request.user_id or auth_user["user_id"]
+        user = session.query(UserModel).filter(UserModel.id == target_user_id).first()
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
             
         thread_id = str(uuid.uuid4())
-        thread = ThreadModel(id=thread_id, user_id=request.user_id, title=request.title)
+        thread = ThreadModel(id=thread_id, user_id=target_user_id, title=request.title)
         session.add(thread)
         session.commit()
         print(f"[ORM] [THREAD] Created new thread: '{thread_id}' for user: '{user.username}'")
@@ -153,44 +360,78 @@ async def create_thread(request: ThreadCreate):
 @router.post("/upload")
 async def upload_document(
     files: List[UploadFile] = File(...),
-    background_tasks: BackgroundTasks = BackgroundTasks()
+    user_id: Optional[str] = Query(None, description="Optional user ID associated with this document"),
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    auth_info: dict = Depends(require_authenticated_user)
 ):
-    """Saves the uploaded files and triggers background indexing for each."""
+    """Saves uploaded files, records in DB, and triggers background indexing for each."""
     results = []
+    effective_user_id = user_id or auth_info.get("user_id")
     
     for file in files:
         safe_filename = _safe_filename(file.filename)
         file_path = os.path.join(UPLOAD_DIR, safe_filename)
+        ext = os.path.splitext(safe_filename)[1].lower().lstrip(".") or "unknown"
 
-        if os.path.exists(file_path):
+        # Check existing DB record
+        with get_db_session() as session:
+            existing_doc = session.query(DocumentModel).filter(DocumentModel.filename == safe_filename).first()
+
+        if os.path.exists(file_path) and existing_doc and existing_doc.status == "INDEXED":
             results.append({
-                "message": f"{safe_filename} has already been uploaded and processed.",
+                "document_id": existing_doc.id,
+                "message": f"{safe_filename} has already been uploaded and indexed.",
                 "file_path": f"/static/{safe_filename}",
                 "filename": safe_filename,
+                "status": "INDEXED",
+                "chunk_count": existing_doc.chunk_count
             })
             continue
 
         try:
             with open(file_path, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
+            file_size = os.path.getsize(file_path)
         except OSError as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Could not save uploaded file {safe_filename}: {exc}",
             ) from exc
 
-        background_tasks.add_task(process_and_index, file_path, safe_filename)
+        # Create or update DocumentModel record in DB
+        doc_id = str(uuid.uuid4())
+        with get_db_session() as session:
+            doc_record = DocumentModel(
+                id=doc_id,
+                filename=safe_filename,
+                file_type=ext,
+                file_size=file_size,
+                status="PENDING",
+                user_id=effective_user_id,
+            )
+            session.add(doc_record)
+            session.commit()
+
+        background_tasks.add_task(process_and_index, file_path, safe_filename, doc_id=doc_id)
         results.append({
+            "document_id": doc_id,
             "message": "File uploaded and indexing started in background.",
             "file_path": f"/static/{safe_filename}",
             "filename": safe_filename,
+            "status": "PENDING"
         })
 
     return {"results": results}
 
+
 @router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
+async def chat(
+    request: ChatRequest, 
+    background_tasks: BackgroundTasks,
+    auth_info: dict = Depends(require_authenticated_user)
+):
     start_time = time.time()
+
     
     # 1. FETCH THE SMART MEMORY FROM ORM (Auto-extracted facts)
     active_memories = get_user_memories(request.user_id)
@@ -238,6 +479,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
         "llm_provider": request.llm_provider,
         "decision_provider": request.decision_provider,
         "decision_model": request.decision_model if request.decision_model else ("llama3.2:3b" if request.decision_provider == "ollama" else "openai/gpt-oss-20b"),
+        "enhancer_provider": getattr(request, "enhancer_provider", None) or request.decision_provider or "ollama",
         "use_rag": request.use_rag,
         "use_okf": request.use_okf
     }
@@ -382,13 +624,209 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
     )
 
 @router.post("/eval", response_model=EvalResponse)
-def evaluate_rag(request: EvalRequest):
+def evaluate_rag(
+    request: EvalRequest,
+    auth_user: dict = Depends(require_authenticated_user)
+):
     """
     Independent API endpoint to evaluate Faithfulness, Answer Relevance, and Context Precision.
-    Uses Gemini 2.5 Flash as an LLM judge.
+    Uses Gemini 2.5 Flash as an LLM judge (protected).
     """
     return evaluate_rag_response(
         query=request.query, 
         context=request.context, 
         answer=request.answer
     )
+
+# ========================================================
+# AUTHENTICATION & API KEY MANAGEMENT
+# ========================================================
+@router.post("/auth/keys", response_model=ApiKeyResponse)
+async def create_api_key_endpoint(
+    request: ApiKeyCreate,
+    auth_info: Optional[dict] = Depends(require_api_key)
+):
+    """Generates a secure API key for a registered user."""
+    with get_db_session() as session:
+        user = session.query(UserModel).filter(UserModel.id == request.user_id).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        plain_key = generate_api_key()
+        key_hash = hash_api_key(plain_key)
+        key_id = str(uuid.uuid4())
+
+        new_key = ApiKeyModel(
+            id=key_id,
+            user_id=request.user_id,
+            key_hash=key_hash,
+            name=request.name or "Default API Key",
+            is_active=1
+        )
+        session.add(new_key)
+        session.commit()
+
+        return ApiKeyResponse(
+            id=key_id,
+            user_id=request.user_id,
+            name=new_key.name,
+            api_key=plain_key,
+            masked_key=mask_api_key(plain_key),
+            is_active=True,
+            created_at=str(new_key.created_at)
+        )
+
+@router.get("/auth/keys")
+async def list_api_keys(
+    user_id: Optional[str] = Query(None),
+    auth_info: Optional[dict] = Depends(require_api_key)
+):
+    """Lists registered API keys with masked tokens."""
+    with get_db_session() as session:
+        query = session.query(ApiKeyModel)
+        if user_id:
+            query = query.filter(ApiKeyModel.user_id == user_id)
+        keys = query.all()
+
+        return [
+            {
+                "id": k.id,
+                "user_id": k.user_id,
+                "name": k.name,
+                "masked_key": f"rag_live_...{k.key_hash[-4:]}",
+                "is_active": bool(k.is_active),
+                "created_at": str(k.created_at),
+                "last_used_at": str(k.last_used_at) if k.last_used_at else None
+            }
+            for k in keys
+        ]
+
+@router.delete("/auth/keys/{key_id}")
+async def revoke_api_key_endpoint(
+    key_id: str,
+    auth_info: Optional[dict] = Depends(require_api_key)
+):
+    """Revokes an API key, immediately blocking access."""
+    with get_db_session() as session:
+        key_record = session.query(ApiKeyModel).filter(ApiKeyModel.id == key_id).first()
+        if not key_record:
+            raise HTTPException(status_code=404, detail="API Key not found")
+        
+        key_record.is_active = 0
+        session.commit()
+        return {"message": f"API Key '{key_record.name}' ({key_id}) has been revoked."}
+
+# ========================================================
+# CRUD & OBSERVABILITY INSPECTION ENDPOINTS
+# ========================================================
+@router.get("/documents", response_model=List[DocumentResponse])
+async def list_documents(
+    user_id: Optional[str] = Query(None),
+    auth_user: dict = Depends(require_authenticated_user)
+):
+    """Lists all uploaded documents and their indexing statuses."""
+    with get_db_session() as session:
+        query = session.query(DocumentModel)
+        effective_user_id = user_id or auth_user.get("user_id")
+        if effective_user_id and auth_user.get("role") != "admin":
+            query = query.filter(DocumentModel.user_id == effective_user_id)
+        elif user_id:
+            query = query.filter(DocumentModel.user_id == user_id)
+        docs = query.order_by(DocumentModel.created_at.desc()).all()
+
+        return [
+            DocumentResponse(
+                id=d.id,
+                filename=d.filename,
+                file_type=d.file_type,
+                file_size=d.file_size,
+                status=d.status,
+                error_message=d.error_message,
+                sql_table_name=d.sql_table_name,
+                chunk_count=d.chunk_count,
+                created_at=str(d.created_at)
+            )
+            for d in docs
+        ]
+
+@router.get("/users")
+async def list_users(auth_user: dict = Depends(require_authenticated_user)):
+    """Lists registered users and their resource counts."""
+    with get_db_session() as session:
+        users = session.query(UserModel).all()
+        return [
+            {
+                "id": u.id,
+                "username": u.username,
+                "thread_count": len(u.threads),
+                "document_count": len(u.documents),
+                "memory_count": len(u.memories)
+            }
+            for u in users
+        ]
+
+@router.get("/users/{user_id}/threads")
+async def list_user_threads(
+    user_id: str,
+    auth_user: dict = Depends(require_authenticated_user)
+):
+    """Lists all chat threads belonging to a user."""
+    with get_db_session() as session:
+        threads = session.query(ThreadModel).filter(ThreadModel.user_id == user_id).all()
+        return [
+            {
+                "id": t.id,
+                "title": t.title,
+                "user_id": t.user_id
+            }
+            for t in threads
+        ]
+
+@router.get("/threads/{thread_id}/history", response_model=ThreadHistoryResponse)
+async def get_thread_history(
+    thread_id: str,
+    auth_user: dict = Depends(require_authenticated_user)
+):
+    """Retrieves conversation history for a thread from the orchestrator checkpoint state."""
+    messages_out = []
+    try:
+        v8_graph = get_graph_app("v8")
+        state = v8_graph.get_state({"configurable": {"thread_id": thread_id}})
+        if state and state.values and "messages" in state.values:
+            for msg in state.values["messages"]:
+                role = "user" if msg.type == "human" else ("assistant" if msg.type == "ai" else msg.type)
+                messages_out.append({
+                    "role": role,
+                    "content": msg.content
+                })
+    except Exception as exc:
+        print(f"[HISTORY] Note: Could not fetch checkpointer state for thread {thread_id}: {exc}")
+
+    return ThreadHistoryResponse(
+        thread_id=thread_id,
+        message_count=len(messages_out),
+        messages=messages_out
+    )
+
+@router.get("/users/{user_id}/memories")
+async def list_user_memories(
+    user_id: str,
+    auth_user: dict = Depends(require_authenticated_user)
+):
+    """Lists all auto-extracted memory facts for a user."""
+    with get_db_session() as session:
+        memories = session.query(UserMemoryModel).filter(UserMemoryModel.user_id == user_id).all()
+        return {
+            "user_id": user_id,
+            "count": len(memories),
+            "memories": [
+                {
+                    "id": m.id,
+                    "fact": m.fact,
+                    "category": m.category,
+                    "created_at": str(m.created_at)
+                }
+                for m in memories
+            ]
+        }
+

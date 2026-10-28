@@ -14,43 +14,89 @@ from app.services.fusion import reciprocal_rank_fusion
 from app.services.okf_service import OKF_STORAGE_FILE, entity_matches_triple
 from app.services.sql_tool import get_database_schema, execute_sql_query
 from app.services.jev_engine import get_jev_engine
+from app.services.query_enhancer import get_query_enhancer
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 # ==========================================
-# 1. SUPERVISOR NODE (JEV SYSTEM-1 ROUTER)
+# 1. SUPERVISOR NODE (PARALLEL JEV ROUTER + QUERY ENHANCER)
 # ==========================================
 def supervisor_node(state: AgentState):
-    query = state["messages"][-1].content
+    messages = state.get("messages", [])
+    raw_query = messages[-1].content if messages else ""
+    history = messages[:-1] if len(messages) > 1 else []
+    
     print(f"\n========================================================")
-    print(f"[V8-SUPERVISOR] Analyzing Query Intent via JEV: '{query}'")
-    print(f"========================================================")
+    print(f"[V8-SUPERVISOR] Ingesting Query: '{raw_query}' (History Turns: {len(history)})")
     
     schema_info = get_database_schema()
     
-    # Launch Modular System 1 Decision Engine (Local Ollama llama3.2:3b by default)
-    jev_engine = get_jev_engine(
-        provider=state.get("decision_provider", "ollama"),
-        model=state.get("decision_model", "llama3.2:3b")
-    )
+    # Provider selection with Ollama support & automatic fallback
+    enhancer_provider = state.get("enhancer_provider") or state.get("decision_provider") or "ollama"
+    decision_provider = state.get("decision_provider", "ollama")
+    decision_model = state.get("decision_model", "llama3.2:3b")
     
-    plan = jev_engine.classify_intent(query, schema_info)
+    # Prepare contextual anchor for JEV primitive intent evaluation
+    jev_input_query = raw_query
+    if history:
+        jev_input_query = f"{raw_query}\n(Recent Chat Context: {history[-1].content[:250]})"
+
+    def _execute_query_enhancer():
+        enhancer = get_query_enhancer(provider=enhancer_provider)
+        return enhancer.enhance(raw_query, messages=history)
+
+    def _execute_jev_classifier():
+        jev_engine = get_jev_engine(provider=decision_provider, model=decision_model)
+        return jev_engine.classify_intent(jev_input_query, schema_info)
+
+    # ⚡ CONCURRENT EXECUTION: JEV ROUTER & QUERY ENHANCER IN ASYNC PARALLEL ⚡
+    print(f"[V8-SUPERVISOR] [PARALLEL-DISPATCH] Launching 2 concurrent instances:")
+    print(f"  -> Instance 1: Query Enhancer ({enhancer_provider.upper()})")
+    print(f"  -> Instance 2: JEV True/False Router ({decision_provider.upper()} / {decision_model})")
     
-    print(f"[V8-SUPERVISOR] Spawning Agents -> RAG: {plan.get('needs_rag')} | OKF: {plan.get('needs_okf')} | SQL: {plan.get('needs_sql')}")
-    if plan.get("sql_query"):
-        print(f"[V8-SUPERVISOR] SQL Target: {plan.get('sql_query')}")
-    if plan.get("search_queries"):
-        print(f"[V8-SUPERVISOR] RAG Target: {plan.get('search_queries')}")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        enhancer_future = executor.submit(_execute_query_enhancer)
+        jev_future = executor.submit(_execute_jev_classifier)
+        
+        enhanced_plan = enhancer_future.result()
+        jev_plan = jev_future.result()
+        
+    effective_query = enhanced_plan.standalone_query
+    if enhanced_plan.is_follow_up:
+        print(f"[V8-SUPERVISOR] [FOLLOW-UP-RESOLVED] '{raw_query}' -> '{effective_query}'")
+    else:
+        print(f"[V8-SUPERVISOR] Standalone Query: '{effective_query}'")
+
+    print(f"[V8-SUPERVISOR] JEV Decisions -> RAG: {jev_plan.get('needs_rag')} | OKF: {jev_plan.get('needs_okf')} | SQL: {jev_plan.get('needs_sql')}")
+    if jev_plan.get("sql_query"):
+        print(f"[V8-SUPERVISOR] SQL Target: {jev_plan.get('sql_query')}")
+
+    # Combine decomposed queries and entities from both parallel instances
+    combined_queries = list(dict.fromkeys(
+        (enhanced_plan.search_queries or []) + 
+        (jev_plan.get("search_queries") or []) + 
+        [effective_query]
+    ))
+    combined_entities = list(dict.fromkeys(
+        (enhanced_plan.entities or []) + 
+        (jev_plan.get("entities") or [])
+    ))
+    
+    print(f"[V8-SUPERVISOR] Search Targets: {combined_queries}")
+    print(f"========================================================")
     
     return {
-        "needs_rag": plan.get("needs_rag", True),
-        "needs_okf": plan.get("needs_okf", False),
-        "needs_sql": plan.get("needs_sql", False),
-        "search_queries": plan.get("search_queries", []),
-        "entities": plan.get("entities", []),
-        "sql_query": plan.get("sql_query", ""),
-        "context_blocks": []
+        "enhanced_query": effective_query,
+        "is_follow_up": enhanced_plan.is_follow_up,
+        "needs_rag": jev_plan.get("needs_rag", True),
+        "needs_okf": jev_plan.get("needs_okf", False),
+        "needs_sql": jev_plan.get("needs_sql", False),
+        "search_queries": combined_queries,
+        "entities": combined_entities,
+        "sql_query": jev_plan.get("sql_query", ""),
+        "context_blocks": ["__RESET__"]  # Flushes context blocks from previous conversational turns
     }
 
 # ==========================================
@@ -162,7 +208,7 @@ def rag_agent(state: AgentState):
     if vault_chunks:
         vault_bm25 = BM25Retriever.from_documents(vault_chunks)
         vault_bm25.k = 10
-        print(f"[RAG-AGENT] ⚡ Loaded Cross-Corpus BM25 Index ({len(vault_chunks)} chunks across {len(vault_files)} docs)")
+        print(f"[RAG-AGENT] [BM25-INDEX] Loaded Cross-Corpus BM25 Index ({len(vault_chunks)} chunks across {len(vault_files)} docs)")
 
     for q in queries:
         # Pinecone supports `$in` for list matching in filter
@@ -189,7 +235,8 @@ def rag_agent(state: AgentState):
                 all_sparse.extend(bm25_retriever.invoke(q))
 
     fused_docs = reciprocal_rank_fusion(all_dense, all_sparse)
-    best_docs, top_scores = rerank_documents_with_scores(query=state["messages"][-1].content, documents=fused_docs, top_n=3)
+    rerank_query = state.get("enhanced_query") or state["messages"][-1].content
+    best_docs, top_scores = rerank_documents_with_scores(query=rerank_query, documents=fused_docs, top_n=3)
     
     rag_text = [
         f"[Page {doc.metadata.get('page', doc.metadata.get('chunk_id', '?'))} | Rerank Score: {doc.metadata.get('reranker_score', 0.0):.3f}]: {doc.page_content}" 
@@ -208,7 +255,7 @@ def rag_agent(state: AgentState):
 def sql_agent(state: AgentState):
     print(f"\n[SQL-AGENT] Data Analyst Mode Executing...")
     
-    query = state["messages"][-1].content
+    query = state.get("enhanced_query") or state["messages"][-1].content
     provider = state.get("llm_provider", "groq") # We can use the primary provider
     
     from app.services.data_analyst import DataAnalystAgent
@@ -305,7 +352,7 @@ def synthesizer_node(state: AgentState):
     final_context, reranker_scores, tool_success, tokens_used = budget_context_blocks(context_blocks, max_tokens=MAX_CONTEXT_TOKENS)
     
     usage_pct = round((tokens_used / MAX_CONTEXT_TOKENS) * 100, 1)
-    print(f"[CONTEXT-BUDGET] 📊 Context Budget: {tokens_used} / {MAX_CONTEXT_TOKENS} tokens ({usage_pct}% used) | Characters: {len(final_context)}")
+    print(f"[CONTEXT-BUDGET] [BUDGET] Context Budget: {tokens_used} / {MAX_CONTEXT_TOKENS} tokens ({usage_pct}% used) | Characters: {len(final_context)}")
     print(f"========================================================\n")
     
     # Enforce max_tokens limit on synthesis to prevent token bloat
@@ -320,7 +367,17 @@ def synthesizer_node(state: AgentState):
     {final_context}
     """
     
-    messages = [SystemMessage(content=prompt)] + state["messages"]
+    # ⚡ SLIDING WINDOW CONVERSATION HISTORY (Prevents context blowouts on long threads) ⚡
+    # We prune active prompt history to the last 6 messages (3 user turns + 3 assistant turns)
+    MAX_HISTORY_MESSAGES = 6
+    history_messages = state.get("messages", [])
+    if len(history_messages) > MAX_HISTORY_MESSAGES:
+        active_messages = history_messages[-MAX_HISTORY_MESSAGES:]
+        print(f"[V8-SYNTHESIZER] [HISTORY-TRIM] Pruned active message history to last {MAX_HISTORY_MESSAGES} messages (omitted {len(history_messages) - MAX_HISTORY_MESSAGES} older turns from prompt).")
+    else:
+        active_messages = history_messages
+        
+    messages = [SystemMessage(content=prompt)] + active_messages
     response = llm.invoke(messages)
     
     return {

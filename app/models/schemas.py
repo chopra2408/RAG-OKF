@@ -13,6 +13,7 @@ class ChatRequest(BaseModel):
     llm_provider: Optional[str] = "groq"
     decision_provider: Optional[str] = "ollama"
     decision_model: Optional[str] = "llama3.2:3b"
+    enhancer_provider: Optional[str] = "ollama"
     document_name: Optional[Union[str, List[str]]] = None
     run_eval: Optional[bool] = False  # <--- Optional flag to trigger Tier-2 Gemini Flash judge
 
@@ -27,6 +28,48 @@ class OKFExtraction(BaseModel):
     
 class UserCreate(BaseModel):
     username: str
+
+class UserSignup(BaseModel):
+    username: str = Field(..., min_length=3, max_length=50, description="Unique username")
+    email: Optional[str] = Field(None, description="User email address")
+    password: str = Field(..., min_length=6, description="Password (at least 6 characters)")
+
+class UserLogin(BaseModel):
+    username_or_email: str = Field(..., description="Username or email")
+    password: str = Field(..., description="Password")
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: str
+    username: str
+    email: Optional[str] = None
+    role: str = "user"
+
+class UserProfile(BaseModel):
+    id: str
+    username: str
+    email: Optional[str] = None
+    role: str = "user"
+    is_active: bool = True
+    created_at: Optional[str] = None
+    thread_count: int = 0
+    document_count: int = 0
+
+class QueryEnhanceRequest(BaseModel):
+    query: str
+    history: Optional[List[Dict[str, str]]] = None
+    generate_hyde: Optional[bool] = False
+    provider: Optional[str] = "groq"
+
+class QueryEnhanceResponse(BaseModel):
+    original_query: str
+    standalone_query: str
+    search_queries: List[str]
+    entities: List[str]
+    is_follow_up: bool
+    intent: str
+    hypothetical_answer: Optional[str] = None
 
 class ThreadCreate(BaseModel):
     user_id: str
@@ -71,4 +114,37 @@ class EvalRequest(BaseModel):
 class EvalResponse(BaseModel):
     scores: dict
     eval_latency_ms: float
-    evaluator_model: str
+    evaluator_model: str
+
+# --- AUTH & API KEY SCHEMAS ---
+class ApiKeyCreate(BaseModel):
+    user_id: str
+    name: Optional[str] = "Default API Key"
+
+class ApiKeyResponse(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    api_key: Optional[str] = None
+    masked_key: Optional[str] = None
+    is_active: bool = True
+    created_at: Optional[str] = None
+    last_used_at: Optional[str] = None
+
+# --- DOCUMENT & HISTORY SCHEMAS ---
+class DocumentResponse(BaseModel):
+    id: str
+    filename: str
+    file_type: str
+    file_size: int
+    status: str
+    error_message: Optional[str] = None
+    sql_table_name: Optional[str] = None
+    chunk_count: int = 0
+    created_at: Optional[str] = None
+
+class ThreadHistoryResponse(BaseModel):
+    thread_id: str
+    message_count: int
+    messages: List[Dict[str, Any]]
+

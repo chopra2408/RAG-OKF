@@ -52,14 +52,21 @@ DATABASE SCHEMA (For SQL):
                 
             return plan
         except Exception as e:
-            print(f"[JEV-ENGINE] Primary provider ({self.provider}) failed or returned invalid format: {e}")
-            
-            # Dynamic Fallback Logic to Cloud
-            if self.provider != "groq":
-                print(f"[JEV-ENGINE] Dynamically switching to Fallback Cloud Provider (GROQ / openai/gpt-oss-20b)...")
-                fallback_engine = JevEngine(provider="groq", model="openai/gpt-oss-20b")
-                return fallback_engine.classify_intent(query, schema_info)
-                
+            print(f"[JEV-ENGINE] Primary provider ({self.provider}) failed: {e}")
+            fallback_provider = "groq" if self.provider == "ollama" else "ollama"
+            fallback_model = "openai/gpt-oss-20b" if fallback_provider == "groq" else "llama3.2:3b"
+            print(f"[JEV-ENGINE] [FALLBACK] Dynamically switching to {fallback_provider.upper()} ({fallback_model})...")
+            try:
+                fallback_engine = JevEngine(provider=fallback_provider, model=fallback_model)
+                chain = fallback_engine.llm | fallback_engine.parser
+                fallback_plan = chain.invoke([HumanMessage(content=prompt)])
+                if isinstance(fallback_plan, dict) and "properties" in fallback_plan and isinstance(fallback_plan["properties"], dict):
+                    fallback_plan = fallback_plan["properties"]
+                if fallback_plan.get("needs_rag") is not None and fallback_plan.get("needs_sql") is not None:
+                    return fallback_plan
+            except Exception as fe:
+                print(f"[JEV-ENGINE] [FALLBACK-ERROR] Both providers failed: {fe}.")
+
             print(f"[JEV-ENGINE] Hard Fallback triggered: Using default safe plan.")
             return {
                 "needs_rag": True,
