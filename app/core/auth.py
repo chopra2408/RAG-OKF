@@ -8,7 +8,6 @@ import jwt
 from fastapi import Security, HTTPException, status, Depends
 from fastapi.security import (
     APIKeyHeader,
-    APIKeyQuery,
     HTTPBearer,
     HTTPAuthorizationCredentials,
     OAuth2PasswordBearer,
@@ -17,9 +16,8 @@ from fastapi.security import (
 from app.core.config import settings
 from app.core.db import get_db_session, ApiKeyModel, UserModel
 
-# Supported Authentication Schemes
+# Supported Authentication Schemes (Strictly Header-based; Query parameter auth deprecated for security)
 api_key_header_scheme = APIKeyHeader(name="X-API-Key", auto_error=False)
-api_key_query_scheme = APIKeyQuery(name="api_key", auto_error=False)
 bearer_scheme = HTTPBearer(auto_error=False)
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/token", auto_error=False)
 
@@ -85,19 +83,16 @@ def mask_api_key(key: str) -> str:
 # ========================================================
 def extract_auth_token(
     header_key: Optional[str] = Security(api_key_header_scheme),
-    query_key: Optional[str] = Security(api_key_query_scheme),
     bearer_token: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
     oauth_token: Optional[str] = Security(oauth2_scheme),
 ) -> Optional[str]:
-    """Extracts credentials from Bearer header, OAuth2 scheme, X-API-Key, or query param."""
+    """Extracts credentials strictly from Authorization Bearer header, OAuth2, or X-API-Key header."""
     if oauth_token:
         return oauth_token.strip()
     if bearer_token and bearer_token.credentials:
         return bearer_token.credentials.strip()
     if header_key:
         return header_key.strip()
-    if query_key:
-        return query_key.strip()
     return None
 
 def verify_api_key(api_key: Optional[str]) -> Optional[dict]:
@@ -108,8 +103,8 @@ def verify_api_key(api_key: Optional[str]) -> Optional[dict]:
     if not api_key:
         return None
 
-    # 1. Dev / Master Key Bypass
-    if settings.DEV_API_KEY and api_key == settings.DEV_API_KEY:
+    # 1. Dev / Master Key Bypass (Disabled in production)
+    if settings.ENVIRONMENT != "production" and settings.DEV_API_KEY and api_key == settings.DEV_API_KEY:
         return {
             "key_id": "master-dev-key",
             "user_id": "system_admin",
@@ -128,7 +123,7 @@ def verify_api_key(api_key: Optional[str]) -> Optional[dict]:
             .first()
         )
         if api_record:
-            api_record.last_used_at = datetime.utcnow()
+            api_record.last_used_at = datetime.now(timezone.utc)
             user = session.query(UserModel).filter(UserModel.id == api_record.user_id).first()
             session.commit()
             return {
@@ -154,7 +149,7 @@ def require_authenticated_user(
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required. Please sign in and provide a valid Bearer JWT token.",
+            detail="Authentication required. Please sign in and provide a valid Bearer JWT token or X-API-Key.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -184,6 +179,18 @@ def require_authenticated_user(
         detail="Invalid or expired authentication token. Please sign in again.",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+def require_admin_user(auth_user: dict = Depends(require_authenticated_user)) -> dict:
+    """
+    Strict Admin authorization dependency: requires authenticated user with role == 'admin'.
+    Rejects non-admin users with HTTP 403 Forbidden.
+    """
+    if auth_user.get("role") != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative privileges required to access this resource."
+        )
+    return auth_user
 
 def get_current_user(token: Optional[str] = Depends(extract_auth_token)) -> dict:
     """Standard alias for requiring an authenticated user."""

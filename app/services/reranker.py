@@ -1,9 +1,16 @@
-from sentence_transformers import CrossEncoder
+from typing import Optional, List, Tuple
 from langchain_core.documents import Document
 
-print("Loading Cross-Encoder model... (This will take a few seconds on first boot)")
-# We use a very small, ultra-fast model perfect for CPU inference
-reranker_model = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2', max_length=512)
+_reranker_model = None
+
+def get_reranker_model():
+    """Lazy loader for CrossEncoder model to eliminate 25s startup penalty on boot and tests."""
+    global _reranker_model
+    if _reranker_model is None:
+        print("[RERANKER] Loading Cross-Encoder model (ms-marco-MiniLM-L-6-v2)...")
+        from sentence_transformers import CrossEncoder
+        _reranker_model = CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2', max_length=512)
+    return _reranker_model
 
 def rerank_documents(query: str, documents: list[Document], top_n: int = 5) -> list[Document]:
     best_docs, _ = rerank_documents_with_scores(query, documents, top_n=top_n)
@@ -13,16 +20,17 @@ def rerank_documents_with_scores(query: str, documents: list[Document], top_n: i
     if not documents:
         return [], []
 
+    model = get_reranker_model()
+
     # Prepare pairs: [(query, chunk1), (query, chunk2), ...]
     pairs = [[query, doc.page_content] for doc in documents]
     
     # Predict scores (logits)
-    scores = reranker_model.predict(pairs)
+    scores = model.predict(pairs)
     
     scored_docs = list(zip(documents, scores))
     scored_docs.sort(key=lambda x: x[1], reverse=True)
     
-    # ⚡ THIS IS WHERE THE LOGS ARE PRINTED IN YOUR TERMINAL ⚡
     print("\n--- RERANKER SCORES ---")
     best_docs = []
     top_scores = []

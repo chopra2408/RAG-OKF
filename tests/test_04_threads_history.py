@@ -14,13 +14,13 @@ def test_create_thread_authorized(client, registered_user):
     assert data["message"] == "Thread created"
 
 def test_create_thread_nonexistent_user(client, registered_user):
-    """Verify creating a thread for a non-existent user ID fails with 404."""
+    """Verify creating a thread for another/non-existent user ID is rejected (403 or 404)."""
     response = client.post(
         "/api/v1/threads",
         headers=registered_user["headers"],
         json={"user_id": f"nonexistent-user-{uuid.uuid4().hex[:6]}", "title": "Ghost"}
     )
-    assert response.status_code == 404
+    assert response.status_code in (403, 404)
 
 def test_list_user_threads(client, registered_user):
     """Verify listing threads returns all threads created by the user."""

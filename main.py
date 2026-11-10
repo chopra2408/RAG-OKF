@@ -1,30 +1,32 @@
 import sys
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)
 
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router
 from app.core.db import init_db
 
-# Run this before the FastAPI app starts
+# Initialize database schema and migrations
 init_db()
 
-app = FastAPI(title="Multimodal RAG System API")
+app = FastAPI(
+    title="Multimodal RAG System API",
+    version="1.0",
+    docs_url="/docs",
+    redoc_url="/redoc"
+)
 
-from fastapi.middleware.cors import CORSMiddleware
+# CORS configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
-
-# Serve the uploaded PDFs so the frontend can display a preview
-app.mount("/static", StaticFiles(directory="uploads"), name="static")
 
 # Include our API routes
 app.include_router(router, prefix="/api/v1")
@@ -40,7 +42,6 @@ def custom_openapi():
         openapi_version="3.0.2",
         routes=app.routes,
     )
-    # Fix the Swagger UI bug that prevents multi-file upload buttons
     for key, val in openapi_schema["components"]["schemas"].items():
         if "properties" in val and "files" in val["properties"]:
             val["properties"]["files"]["items"] = {"type": "string", "format": "binary"}

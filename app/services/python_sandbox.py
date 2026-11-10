@@ -23,6 +23,14 @@ FORBIDDEN_ATTRIBUTES = {
     "kill", "terminate", "exit", "environ", "argv", "modules", "walk"
 }
 
+SENSITIVE_FILE_PATTERNS = [
+    r"\.env\b",
+    r"memory\.db\b",
+    r"okf_knowledge_graph\.json\b",
+    r"\.\./",
+    r"\.\.\\"
+]
+
 DESTRUCTIVE_SQL_PATTERNS = [
     r"\bdrop\s+table\b",
     r"\bdelete\s+from\b",
@@ -35,19 +43,25 @@ def validate_code_safety(code: str) -> tuple[bool, str]:
     Parses code into an AST and ensures no forbidden modules, built-ins,
     or dangerous file-system / network functions are called.
     """
-    # 1. Check for destructive SQL injections in string literals
     lower_code = code.lower()
+
+    # 1. Check for destructive SQL injections in string literals
     for pattern in DESTRUCTIVE_SQL_PATTERNS:
         if re.search(pattern, lower_code):
             return False, f"Security Violation: Destructive SQL command detected ('{pattern}')."
 
-    # 2. Parse AST
+    # 2. Check for attempts to touch sensitive files or environment secrets
+    for pattern in SENSITIVE_FILE_PATTERNS:
+        if re.search(pattern, lower_code):
+            return False, f"Security Violation: Access to sensitive file or path traversal detected ('{pattern}')."
+
+    # 3. Parse AST
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
         return False, f"Syntax Error in generated code: {e}"
 
-    # 3. Traverse AST nodes
+    # 4. Traverse AST nodes
     for node in ast.walk(tree):
         # Check imports: import os, from subprocess import ...
         if isinstance(node, ast.Import):
@@ -86,10 +100,8 @@ def execute_python_code(code: str, timeout_seconds: int = 10) -> str:
     Uses sys.executable to ensure execution happens in the active environment.
     Returns the standard output or error message.
     """
-    # Clean up markdown if the LLM wrapped it in ```python ... ```
     clean_code = re.sub(r"```python|```", "", code).strip()
     
-    # ⚡ DEFENSIVE AST SECURITY CHECK ⚡
     is_safe, security_error = validate_code_safety(clean_code)
     if not is_safe:
         print(f"[PYTHON-SANDBOX] [BLOCKED] {security_error}")
@@ -97,32 +109,16 @@ def execute_python_code(code: str, timeout_seconds: int = 10) -> str:
         
     print(f"[PYTHON-SANDBOX] [SECURE] AST code validation passed. Zero security violations detected.")
     
-    print("\n" + "="*50)
-    print(f"[PYTHON-SANDBOX] [EXEC] Executing Generated Code using: {sys.executable}")
-    print("-" * 50)
-    try:
-        print(clean_code)
-    except Exception:
-        print(clean_code.encode("ascii", errors="replace").decode("ascii"))
-    print("=" * 50 + "\n")
-    
-    # We write the code to a temporary file to execute it
     with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as temp_file:
-        # Add some default imports so the LLM doesn't always have to
         setup_code = """
 import pandas as pd
 import numpy as np
-import sqlite3
 import json
-
-# Provide an easy connection to the memory.db if needed
-db_path = "memory.db"
 """
         temp_file.write(setup_code + "\n" + clean_code)
         temp_path = temp_file.name
 
     try:
-        # Run the code as a subprocess in the active environment
         result = subprocess.run(
             [sys.executable, temp_path],
             capture_output=True,
@@ -154,6 +150,8 @@ db_path = "memory.db"
         print(f"[PYTHON-SANDBOX] [ERROR] Unexpected Error: {str(e)}")
         return f"EXECUTION ERROR: {str(e)}"
     finally:
-        # Clean up the temporary file
         if os.path.exists(temp_path):
-            os.remove(temp_path)
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass

@@ -1,5 +1,7 @@
 import os
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_community.retrievers import BM25Retriever
@@ -15,9 +17,6 @@ from app.services.okf_service import OKF_STORAGE_FILE, entity_matches_triple
 from app.services.sql_tool import get_database_schema, execute_sql_query
 from app.services.jev_engine import get_jev_engine
 from app.services.query_enhancer import get_query_enhancer
-
-import sqlite3
-from concurrent.futures import ThreadPoolExecutor
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 # ==========================================
@@ -60,8 +59,31 @@ def supervisor_node(state: AgentState):
         enhancer_future = executor.submit(_execute_query_enhancer)
         jev_future = executor.submit(_execute_jev_classifier)
         
-        enhanced_plan = enhancer_future.result()
-        jev_plan = jev_future.result()
+        try:
+            enhanced_plan = enhancer_future.result(timeout=10.0)
+        except Exception as e:
+            print(f"[V8-SUPERVISOR] [WARN] Query Enhancer timed out or failed ({e}). Using raw query fallback.")
+            from app.services.query_enhancer import EnhancedQueryPlan
+            enhanced_plan = EnhancedQueryPlan(
+                standalone_query=raw_query,
+                search_queries=[raw_query],
+                entities=[],
+                is_follow_up=False,
+                intent="factual_qa"
+            )
+
+        try:
+            jev_plan = jev_future.result(timeout=10.0)
+        except Exception as e:
+            print(f"[V8-SUPERVISOR] [WARN] JEV classifier timed out or failed ({e}). Using safe routing fallback.")
+            jev_plan = {
+                "needs_rag": True,
+                "needs_okf": False,
+                "needs_sql": False,
+                "search_queries": [raw_query],
+                "entities": [],
+                "sql_query": ""
+            }
         
     effective_query = enhanced_plan.standalone_query
     if enhanced_plan.is_follow_up:
@@ -112,7 +134,6 @@ def route_agents(state: AgentState):
     
     # --- SMART OVERRIDE HEURISTIC ---
     # The Data Analyst is self-sufficient for pure DB/analytical queries.
-    # We skip RAG & OKF to save tokens and latency unless documents are explicitly requested.
     query = state["messages"][-1].content.lower()
     has_docs = len(state.get("document_names", [])) > 0
     explicit_doc_mention = any(word in query for word in ["document", "pdf", "file", "report", "text", "context", "notes", "policy", "review"])
@@ -121,9 +142,8 @@ def route_agents(state: AgentState):
         print("[V8-ROUTER] Smart Override: Pure DB/analytical query detected. Suppressing RAG & OKF.")
         needs_rag = False
         needs_okf = False
-    # --------------------------------
 
-    # Only run the agent if JEV decided it's needed AND it's not globally disabled
+    # Strictly obey user switches: if disabled by user, NEVER execute that agent
     if needs_rag and state.get("use_rag", True):
         active_agents.append("rag_agent")
     if needs_okf and state.get("use_okf", True):
@@ -131,41 +151,60 @@ def route_agents(state: AgentState):
     if needs_sql:
         active_agents.append("sql_agent")
         
+    # If no specialist agent is required or permitted, route directly to synthesizer
     if not active_agents:
-        # Failsafe
-        active_agents.append("rag_agent")
+        print("[V8-ROUTER] Conversational turn: No specialist agents selected. Routing directly to synthesizer.")
+        return ["synthesizer"]
         
     print(f"[V8-ROUTER] Launching parallel execution across: {active_agents}")
     return active_agents
 
 # ==========================================
-# 4. THE PARALLEL AGENTS
+# 4. THE PARALLEL AGENTS (MULTI-TENANT ISOLATED)
 # ==========================================
 
 def okf_agent(state: AgentState):
-    print(f"\n[OKF-AGENT] Searching Knowledge Graph for entities: {state.get('entities')}...")
-    doc_names = state.get("document_names", [])
+    user_id = state.get("user_id")
+    requested_docs = state.get("document_names", [])
     entities = state.get("entities", [])
+    print(f"\n[OKF-AGENT] Searching Knowledge Graph for entities: {entities}...")
     
+    # Resolve authorized documents owned by this user
+    user_doc_names = []
+    if user_id:
+        try:
+            from app.core.db import get_db_session, DocumentModel
+            with get_db_session() as session:
+                user_records = session.query(DocumentModel).filter(
+                    DocumentModel.user_id == user_id,
+                    DocumentModel.status == "INDEXED"
+                ).all()
+                user_doc_names = [d.filename for d in user_records]
+        except Exception:
+            pass
+
+    if requested_docs and user_id:
+        docs_to_search = [d for d in requested_docs if d in user_doc_names]
+    elif requested_docs:
+        docs_to_search = requested_docs
+    else:
+        docs_to_search = user_doc_names
+
     okf_triples = []
-    if os.path.exists(OKF_STORAGE_FILE):
+    if os.path.exists(OKF_STORAGE_FILE) and docs_to_search:
         with open(OKF_STORAGE_FILE, "r", encoding="utf-8") as f:
             graph = json.load(f)
-            if not doc_names:
-                docs_to_search = list(graph.keys())
-            else:
-                docs_to_search = [d for d in doc_names if d in graph]
-            
             for doc in docs_to_search:
-                for triple in graph.get(doc, []):
-                    subj, obj, pred = triple.get("subject", ""), triple.get("object", ""), triple.get("predicate", "")
-                    for ent in entities:
-                        if entity_matches_triple(ent, subj, obj):
-                            fact = f"[{doc}] {subj} | {pred} | {obj}"
-                            if fact not in okf_triples:
-                                okf_triples.append(fact)
-                                print(f"  -> [OKF-AGENT MATCH]: {subj} -> {pred} -> {obj}")
-                            break
+                if doc in graph:
+                    for triple in graph.get(doc, []):
+                        subj, obj, pred = triple.get("subject", ""), triple.get("object", ""), triple.get("predicate", "")
+                        for ent in entities:
+                            if entity_matches_triple(ent, subj, obj):
+                                fact = f"[{doc}] {subj} | {pred} | {obj}"
+                                if fact not in okf_triples:
+                                    okf_triples.append(fact)
+                                    print(f"  -> [OKF-AGENT MATCH]: {subj} -> {pred} -> {obj}")
+                                break
                                 
     if okf_triples:
         print(f"[OKF-AGENT] Found {len(okf_triples)} facts.")
@@ -175,23 +214,43 @@ def okf_agent(state: AgentState):
     return {"context_blocks": []}
 
 def rag_agent(state: AgentState):
-    print(f"\n[RAG-AGENT] Executing Hybrid Vector + BM25 Search...")
+    print(f"\n[RAG-AGENT] Executing Multi-Tenant Hybrid Vector + BM25 Search...")
+    user_id = state.get("user_id")
+    requested_docs = state.get("document_names", [])
     queries = state.get("search_queries") or [state["messages"][-1].content]
-    doc_names = state.get("document_names", [])
     
+    # ⚡ MULTI-TENANCY ISOLATION ⚡
+    # 1. Resolve authorized documents owned by this user
+    user_doc_names = []
+    if user_id:
+        try:
+            from app.core.db import get_db_session, DocumentModel
+            with get_db_session() as session:
+                user_records = session.query(DocumentModel).filter(
+                    DocumentModel.user_id == user_id,
+                    DocumentModel.status == "INDEXED"
+                ).all()
+                user_doc_names = [d.filename for d in user_records]
+        except Exception as dbe:
+            print(f"[RAG-AGENT] [WARN] Could not load user documents from DB: {dbe}")
+            
+    # If the user specified document names, enforce that they can ONLY search their own documents
+    if requested_docs and user_id:
+        effective_docs = [d for d in requested_docs if d in user_doc_names]
+        if not effective_docs:
+            print(f"[RAG-AGENT] [SECURITY] User '{user_id}' requested foreign documents {requested_docs}. Suppressed.")
+    elif requested_docs:
+        effective_docs = requested_docs
+    else:
+        effective_docs = user_doc_names
+        
     vector_store = get_vector_store()
     all_dense, all_sparse = [], []
     
-    # Vault BM25 Prep - CROSS DOCUMENT
+    # Vault BM25 Prep - Scoped strictly to this user's authorized documents
     vault_chunks, vault_bm25 = [], None
+    vault_files = [f"{os.path.splitext(doc)[0].replace(' ', '_')}.md" for doc in effective_docs]
     
-    vault_files = []
-    if not doc_names:
-        if os.path.exists("okf_vault"):
-            vault_files = [f for f in os.listdir("okf_vault") if f.endswith(".md")]
-    else:
-        vault_files = [f"{os.path.splitext(doc)[0].replace(' ', '_')}.md" for doc in doc_names]
-        
     for v_file in vault_files:
         vault_path = os.path.join("okf_vault", v_file)
         if os.path.exists(vault_path):
@@ -201,38 +260,57 @@ def rag_agent(state: AgentState):
                 with open(vault_path, "r", encoding="utf-8") as vf:
                     vault_text = vf.read()
                 splitter = MarkdownTextSplitter(chunk_size=1200, chunk_overlap=200)
-                vault_chunks.extend([LCDoc(page_content=c, metadata={"document_name": v_file.replace(".md", ""), "chunk_id": i}) for i, c in enumerate(splitter.split_text(vault_text))])
+                vault_chunks.extend([
+                    LCDoc(page_content=c, metadata={"document_name": v_file.replace(".md", ""), "chunk_id": i}) 
+                    for i, c in enumerate(splitter.split_text(vault_text))
+                ])
             except Exception:
                 pass
                 
     if vault_chunks:
         vault_bm25 = BM25Retriever.from_documents(vault_chunks)
         vault_bm25.k = 10
-        print(f"[RAG-AGENT] [BM25-INDEX] Loaded Cross-Corpus BM25 Index ({len(vault_chunks)} chunks across {len(vault_files)} docs)")
+        print(f"[RAG-AGENT] [BM25-INDEX] Loaded Tenant BM25 Index ({len(vault_chunks)} chunks across {len(vault_files)} docs)")
 
     for q in queries:
-        # Pinecone supports `$in` for list matching in filter
         search_kwargs = {"k": 10}
         corpus_kwargs = {"k": 50}
         
-        if doc_names:
-            if len(doc_names) > 1:
-                search_kwargs["filter"] = {"document_name": {"$in": doc_names}}
-                corpus_kwargs["filter"] = {"document_name": {"$in": doc_names}}
+        # Mandatory server-generated tenant filters
+        if user_id:
+            if effective_docs:
+                if len(effective_docs) > 1:
+                    filter_dict = {"user_id": user_id, "document_name": {"$in": effective_docs}}
+                else:
+                    filter_dict = {"user_id": user_id, "document_name": effective_docs[0]}
             else:
-                search_kwargs["filter"] = {"document_name": doc_names[0]}
-                corpus_kwargs["filter"] = {"document_name": doc_names[0]}
+                filter_dict = {"user_id": user_id}
+            search_kwargs["filter"] = filter_dict
+            corpus_kwargs["filter"] = filter_dict
+        elif effective_docs:
+            if len(effective_docs) > 1:
+                filter_dict = {"document_name": {"$in": effective_docs}}
+            else:
+                filter_dict = {"document_name": effective_docs[0]}
+            search_kwargs["filter"] = filter_dict
+            corpus_kwargs["filter"] = filter_dict
                 
-        all_dense.extend(vector_store.as_retriever(search_kwargs=search_kwargs).invoke(q))
-        
+        try:
+            all_dense.extend(vector_store.as_retriever(search_kwargs=search_kwargs).invoke(q))
+        except Exception as ve:
+            print(f"[RAG-AGENT] [WARN] Dense vector search note: {ve}")
+            
         if vault_bm25:
             all_sparse.extend(vault_bm25.invoke(q))
-        else:
-            corpus_docs = vector_store.similarity_search(query=q, **corpus_kwargs)
-            if corpus_docs:
-                bm25_retriever = BM25Retriever.from_documents(corpus_docs)
-                bm25_retriever.k = 10
-                all_sparse.extend(bm25_retriever.invoke(q))
+        elif effective_docs:
+            try:
+                corpus_docs = vector_store.similarity_search(query=q, **corpus_kwargs)
+                if corpus_docs:
+                    bm25_retriever = BM25Retriever.from_documents(corpus_docs)
+                    bm25_retriever.k = 10
+                    all_sparse.extend(bm25_retriever.invoke(q))
+            except Exception:
+                pass
 
     fused_docs = reciprocal_rank_fusion(all_dense, all_sparse)
     rerank_query = state.get("enhanced_query") or state["messages"][-1].content
@@ -256,7 +334,7 @@ def sql_agent(state: AgentState):
     print(f"\n[SQL-AGENT] Data Analyst Mode Executing...")
     
     query = state.get("enhanced_query") or state["messages"][-1].content
-    provider = state.get("llm_provider", "groq") # We can use the primary provider
+    provider = state.get("llm_provider", "groq")
     
     from app.services.data_analyst import DataAnalystAgent
     analyst = DataAnalystAgent(provider=provider)
@@ -355,7 +433,6 @@ def synthesizer_node(state: AgentState):
     print(f"[CONTEXT-BUDGET] [BUDGET] Context Budget: {tokens_used} / {MAX_CONTEXT_TOKENS} tokens ({usage_pct}% used) | Characters: {len(final_context)}")
     print(f"========================================================\n")
     
-    # Enforce max_tokens limit on synthesis to prevent token bloat
     llm = get_llm(state.get("llm_provider", "groq"), max_tokens=2048)
     prompt = f"""
     {state.get('system_prompt', 'You are a highly accurate enterprise assistant.')}
@@ -367,13 +444,10 @@ def synthesizer_node(state: AgentState):
     {final_context}
     """
     
-    # ⚡ SLIDING WINDOW CONVERSATION HISTORY (Prevents context blowouts on long threads) ⚡
-    # We prune active prompt history to the last 6 messages (3 user turns + 3 assistant turns)
     MAX_HISTORY_MESSAGES = 6
     history_messages = state.get("messages", [])
     if len(history_messages) > MAX_HISTORY_MESSAGES:
         active_messages = history_messages[-MAX_HISTORY_MESSAGES:]
-        print(f"[V8-SYNTHESIZER] [HISTORY-TRIM] Pruned active message history to last {MAX_HISTORY_MESSAGES} messages (omitted {len(history_messages) - MAX_HISTORY_MESSAGES} older turns from prompt).")
     else:
         active_messages = history_messages
         
@@ -403,8 +477,8 @@ v8_workflow.add_node("synthesizer", synthesizer_node)
 # Set Entry Point
 v8_workflow.set_entry_point("supervisor")
 
-# Dynamic Parallel Routing
-v8_workflow.add_conditional_edges("supervisor", route_agents, ["rag_agent", "okf_agent", "sql_agent"])
+# Dynamic Parallel Routing (Includes synthesizer direct edge for conversational turns)
+v8_workflow.add_conditional_edges("supervisor", route_agents, ["rag_agent", "okf_agent", "sql_agent", "synthesizer"])
 
 # All Agents converge on Synthesizer
 v8_workflow.add_edge("rag_agent", "synthesizer")

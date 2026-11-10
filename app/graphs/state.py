@@ -17,6 +17,10 @@ def merge_context_blocks(existing: list, update: list) -> list:
     return (existing or []) + update
 
 class AgentState(TypedDict, total=False):
+    # Tenant & Ownership Scoping
+    user_id: str
+    authorized_document_names: List[str]
+    
     # Core Chat & Execution
     messages: Annotated[List[BaseMessage], add]
     system_prompt: str
@@ -44,6 +48,7 @@ class AgentState(TypedDict, total=False):
     needs_rag: bool
     needs_okf: bool
     needs_sql: bool
+    agents_executed: List[str]
     
     # Legacy Self-Correction Fields (V5)
     generation_retries: int 
